@@ -44,14 +44,19 @@ class RQ1Plotter(Plotter):
                 avg = []
                 for i in sorted(self.x_data):
                     weighted_sum = 0.0
+                    has_value = False
                     for dataset in datasets:
-                        value = datasets[dataset][i]
-                        if isinstance(value, str) and value.endswith("%"):
-                            value = float(value.replace("%", ""))
+                        raw_value = datasets[dataset].get(i)
+                        if raw_value is None:
+                            continue
+                        has_value = True
+                        if isinstance(raw_value, str) and raw_value.endswith("%"):
+                            value = float(raw_value.replace("%", ""))
                         else:
-                            value = float(value)
+                            value = float(raw_value)
                         weighted_sum += value * self.weights[test_settings][dataset]
-                    avg.append(weighted_sum)
+                    if has_value:
+                        avg.append(weighted_sum)
 
                 self.data[test_settings][model] = avg
 
@@ -59,40 +64,71 @@ class RQ1Plotter(Plotter):
     def _plot_data(self):
         self._read_csv('script/plotters/src/rq1-baseline.csv')
         self._compute_weighted_average()
-        values = [v for test_settings in self.data for model in self.data[test_settings]
-                  for v in self.data[test_settings][model]]
-        if not values:
+        values = [
+            v
+            for test_settings in self.data
+            for model in self.data[test_settings]
+            for v in self.data[test_settings][model]
+        ]
+        if not values or not self.x_data:
             print("No data to plot.")
             return
-        min_y, max_y = min(values), max(values)
 
+        os.makedirs(self.dest_folder, exist_ok=True)
+
+        min_y, max_y = min(values), max(values)
+        
         x_ticks = ([1e6, 1e7, 1e8, 5e8], ['10^6', '10^7', '10^8', '5*10^8'])
 
         for test_settings in self.data:
-            labels = sorted(list(self.data[test_settings].keys()))
-            y_data = [self.data[test_settings][model] for model in labels]
+            raw_labels = sorted(list(self.data[test_settings].keys()))
+            labels = []
+            y_data = []
 
-            multiline_graph(x_data=self.x_data,
-                            y_data=y_data,
-                            x_caption="# generated passwords",
-                            y_caption="% of guessed passwords",
-                            x_log_scale=True,
-                            x_lim=[min(self.x_data), max(self.x_data)],
-                            y_lim=[min_y, max_y + 1],
-                            x_ticks=x_ticks,
-                            labels=labels,
-                            dest_path=os.path.join(self.dest_folder, f"{test_settings}.pdf"),
-                            fontsize=13,
-                            legend_params={
-                                "loc": "upper left",
-                            })
+            for label in raw_labels:
+                series = self.data[test_settings][label]
+                if isinstance(series, list) and len(series) == len(self.x_data) and len(series) > 0:
+                    labels.append(label)
+                    y_data.append(series)
+                else:
+                    print(
+                        f"Skipping series '{label}' under '{test_settings}': "
+                        f"expected {len(self.x_data)} points, got {len(series) if isinstance(series, list) else 0}."
+                    )
+
+            if not y_data:
+                print(f"Skipping plot for '{test_settings}': no series match x_data length.")
+                continue
+
+            x_lim = [min(self.x_data), max(self.x_data)]
+            y_lim = [min_y, max_y + 1]
+
+            multiline_graph(
+                x_data=self.x_data,
+                y_data=y_data,
+                x_caption="# generated passwords",
+                y_caption="% of guessed passwords",
+                x_log_scale=True,
+                x_lim=x_lim,
+                y_lim=y_lim,
+                x_ticks=x_ticks,
+                labels=labels,
+                dest_path=os.path.join(self.dest_folder, f"{test_settings}.pdf"),
+                fontsize=13,
+                legend_params={
+                    "loc": "upper left",
+                },
+            )
 
     def _extra(self):
-        if not self.data:
+        if not self.data or not self.x_data or len(self.x_data) < 2:
             return
+        os.makedirs(self.dest_folder, exist_ok=True)
         total_gain, relative_gain = self._compute_marginal_gain()
-        self._diz_to_csv(total_gain, os.path.join(self.dest_folder, "marginal_gain_absolute.csv"))
-        self._diz_to_csv(relative_gain, os.path.join(self.dest_folder, "marginal_gain_relative.csv"))
+        if total_gain:
+            self._diz_to_csv(total_gain, os.path.join(self.dest_folder, "marginal_gain_absolute.csv"))
+        if relative_gain:
+            self._diz_to_csv(relative_gain, os.path.join(self.dest_folder, "marginal_gain_relative.csv"))
 
     def _compute_marginal_gain(self,):
         gain_total, gain_relative = {}, {}

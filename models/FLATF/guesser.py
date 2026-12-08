@@ -1,20 +1,22 @@
-import numpy
-import torch
-import numpy as np
-import torch.nn.functional as F
 import gzip
+import numpy as np
+import torch
+import torch.nn.functional as F
 
-class Guesser():
-    def __init__(self, model, params, data, lower_probability_threshold, output_file, device):
+
+class Guesser:
+    def __init__(
+        self, model, params, data, lower_probability_threshold, output_file, device
+    ):
         self.model = model
         self.data = data
         self.max_len = self.data.max_length
         self.params = params
         self.lower_probability_threshold = lower_probability_threshold
-        self.chunk_size_guesser = self.params['eval']['chunk_size_guesser']
+        self.chunk_size_guesser = self.params["eval"]["chunk_size_guesser"]
         self.n_generated_passwords = 0
         self.generated_passwords = []
-        self.PASSWORD_END = '\n'
+        self.PASSWORD_END = "\n"
         self.pwd_end_idx = self.data.tokenizer.char_indices[self.PASSWORD_END]
         self.output_file = output_file
         self.device = device
@@ -24,28 +26,12 @@ class Guesser():
         with torch.no_grad():
             output = self.model(x_data)
             output = F.softmax(output, dim=1)
-            output = np.array(output.to("cpu"), dtype=numpy.float64)
+            output = np.array(output.to("cpu"), dtype=np.float64)
         return output
 
     def encode_passwords(self, astring_list):
-        max_len = self.max_len
-        x_data = []
-
-        for password in astring_list:
-            current_password = []
-
-            for char in password:
-                encoded_char = self.data.charmap[char]
-                current_password.append(encoded_char)
-
-            while len(current_password) < max_len:
-                current_password.append(0)
-
-            x_data.append(current_password)
-
-        x_data = torch.tensor(np.array(x_data), dtype=torch.long).to(self.device)
-        x_data = F.one_hot(x_data, self.data.charmap_size).to(self.device).to(torch.float32)
-        return x_data
+        x_data = self.data.tokenizer.encode_many(astring_list, maxlen=self.max_len)
+        return torch.tensor(x_data, dtype=torch.float32).to(self.device)
 
     def relevel_prediction(self, preds, astring):
         if isinstance(astring, tuple):
@@ -55,8 +41,8 @@ class Guesser():
         if not self.pwd_is_valid(astring):
             preds[self.data.tokenizer.char_indices[self.PASSWORD_END]] = 0
         elif len(astring) == self.max_len or (
-                isinstance(astring, tuple) and
-                astring_joined_len == self.max_len):
+            isinstance(astring, tuple) and astring_joined_len == self.max_len
+        ):
             multiply = np.zeros(len(preds))
             multiply[self.pwd_end_idx] = 1
             preds[self.pwd_end_idx] = 1
@@ -68,28 +54,33 @@ class Guesser():
 
     def pwd_is_valid(self, pwd):
         if isinstance(pwd, tuple):
-            pwd = ''.join(pwd)
+            pwd = "".join(pwd)
         pwd = pwd.strip(self.PASSWORD_END)
-        answer = (all(map(lambda c: c in self.data.char_bag, pwd)) and
-                  len(pwd) <= self.max_len and
-                  len(pwd) >= 4)
+        answer = (
+            all(map(lambda c: c in self.data.char_bag, pwd))
+            and len(pwd) <= self.max_len
+            and len(pwd) >= 4
+        )
         return answer
 
     def relevel_prediction_many(self, pred_list, str_list):
-        if (self.pwd_is_valid(str_list[0]) and len(str_list[0]) != self.max_len):
+        if self.pwd_is_valid(str_list[0]) and len(str_list[0]) != self.max_len:
             return
         for i, pred_item in enumerate(pred_list):
             self.relevel_prediction(pred_item[0], str_list[i])
 
     def conditional_probs_many(self, astring_list):
-        x_data = self.data.tokenizer.encode_many(astring_list)
-        x_data = torch.tensor(np.array(x_data), dtype=torch.float32).to(self.device)
+        x_data = self.encode_passwords(astring_list)
 
         answer = self.generate(x_data)
         if len(answer.shape) == 2:
             answer = np.expand_dims(answer, axis=1)
 
-        assert answer.shape == (len(astring_list), 1, self.data.tokenizer.vocab_size)
+        assert answer.shape == (
+            len(astring_list),
+            1,
+            self.data.tokenizer.vocab_size,
+        )
 
         self.relevel_prediction_many(answer, astring_list)
         return answer
@@ -134,7 +125,9 @@ class Guesser():
         file_buffer = []
         for i, cur_node in enumerate(node_list):
             astring, prob = cur_node
-            for next_node in self.next_nodes(astring, prob, predictions[i][0], file_buffer):
+            for next_node in self.next_nodes(
+                astring, prob, predictions[i][0], file_buffer
+            ):
                 node_batch.append(next_node)
                 if len(node_batch) == self.chunk_size_guesser:
                     self.super_node_recur(node_batch, file)
@@ -152,16 +145,17 @@ class Guesser():
             self.super_node_recur(node_batch, file)
             node_batch = []
 
-    def _recur(self, file, astring='', prob=1):
+    def _recur(self, file, astring="", prob=1):
         self.super_node_recur([(astring, prob)], file)
 
     def starting_node(self, default_value):
         return default_value
 
-    def guess(self, astring='', prob=1):
-        with gzip.open(self.output_file, 'at') as file:
+    def guess(self, astring="", prob=1):
+        with gzip.open(self.output_file, "at") as file:
             self._recur(file, self.starting_node(astring), prob)
 
-    def complete_guessing(self, start='', start_prob=1):
+    def complete_guessing(self, start="", start_prob=1):
         self.guess(start, start_prob)
         return self.n_generated_passwords
+    

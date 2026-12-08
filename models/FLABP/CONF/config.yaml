@@ -1,11 +1,15 @@
 data:
-  char_bag: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789~!@#$%^&*(),.<>/?'\"{}[]\\|-_=+;: `\n"
+  char_bag: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789~!@#$%^&*(),.<>/?'\"{}[]\\|-_=+;: `"
+  bpe_vocab_size: 512
+  max_token_len: 13
 
 train:
-  batch_size: 1024
-  dense_hidden_size: 128
-  epochs: 5
   lstm_hidden_size: 256
+  dense_hidden_size: 128
+  embedding_dim: 128
+  epochs: 5
+  batch_size: 1024
+  learning_rate: 0.001
 
 eval:
   checkpoint_frequency: 3

@@ -192,8 +192,17 @@ class Model:
                 "match_percentage",
             ]
 
-            infos = self.settings["output_path"].split("/")
+            normalized_path = os.path.normpath(self.settings["output_path"])
+            infos = normalized_path.split(os.sep)
+            if len(infos) < 5:
+                raise ValueError(
+                    f"Unexpected output_path structure ({self.settings['output_path']!r}): "
+                    f"expected at least 5 path segments, got {infos}"
+                )
+
             csv_path = os.path.join(infos[0], infos[1], f"{infos[1]}.csv")
+            os.makedirs(os.path.dirname(csv_path), exist_ok=True)
+
             model_name = infos[2]
             if "-" in model_name:
                 model_name = model_name.replace("-", "")
@@ -390,7 +399,10 @@ class Model:
         save_guesses = self.save_guesses and not validation_mode
         save_matches = self.save_matches and not validation_mode
 
-        evaluation_batch_size = int(self.params["eval"]["evaluation_batch_size"])
+        evaluation_batch_size = max(
+        int(self.params["eval"].get("evaluation_batch_size", 0)),
+        int(n_samples) + 1,
+        )
         if n_samples < evaluation_batch_size:
             n_batches, evaluation_batch_size = 1, int(n_samples)
         else:
@@ -419,6 +431,8 @@ class Model:
 
             else:
                 self.guesses.extend(generated_passwords)
+                if not isinstance(generated_passwords, (set, frozenset)):
+                    generated_passwords = set(generated_passwords)
                 self.matches.update(generated_passwords & self.data.test_passwords)
 
                 self.guessing_strategy(evaluation_batch_size, eval_dict)

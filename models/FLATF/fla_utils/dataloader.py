@@ -2,20 +2,30 @@ import numpy as np
 
 from models.FLATF.fla_utils.tokenizer import Tokenizer
 
-class DataLoader():
-    def __init__(self, train_passwords, test_passwords, max_length, params):
-        self.PASSWORD_END = '\n'
 
+class DataLoader:
+    def __init__(self, train_passwords, test_passwords, max_length, params):
+        self.PASSWORD_END = "\n"
         self.max_length = max_length
 
-        self.char_bag = params['data']['char_bag']
-        self.tokenizer = Tokenizer(self.char_bag, self.max_length, self.PASSWORD_END, padding_character=False)
+        self.char_bag = params["data"]["char_bag"]
+        self.tokenizer = Tokenizer(
+            self.char_bag,
+            self.max_length,
+            self.PASSWORD_END,
+            padding_character=False,
+        )
 
         self.train_passwords = train_passwords
         self.test_passwords = set(test_passwords)
 
+        # Fit character IDF weights on the training passwords
+        self.tokenizer.fit_idf(self.train_passwords)
+
     def prepare_y_data(self, y_str_list):
-        y_vec = np.zeros((len(y_str_list), self.tokenizer.vocab_size), dtype=np.bool_)
+        y_vec = np.zeros(
+            (len(y_str_list), self.tokenizer.vocab_size), dtype=np.float32
+        )
         self.tokenizer.y_encode_into(y_vec, y_str_list)
         return y_vec
 
@@ -39,10 +49,10 @@ class DataLoader():
         return x_vec, y_vec
 
     def get_batches(self, batch_size=128, is_train=True):
-        data = self.train_passwords if is_train else self.test_passwords
+        data = self.train_passwords if is_train else list(self.test_passwords)
 
         for i in range(0, len(data) - batch_size + 1, batch_size):
-            batch = [pwd for pwd in data[i:i + batch_size]]
+            batch = [pwd for pwd in data[i : i + batch_size]]
             x_vec, y_vec = self.prepare_data(batch)
             yield x_vec, y_vec
 
@@ -52,10 +62,14 @@ class DataLoader():
     def get_train_size(self):
         return len(self.train_passwords)
 
+    def encode_password(self, password):
+        return self.tokenizer.encode(password, maxlen=self.max_length)
+
     def remove_padding(self, password):
-        # bos eos and pad tokens are already removed
+
         return password
 
     def decode_password(self, password):
-        # passwords are already decoded
+
         return password
+    

@@ -160,11 +160,12 @@ class FLA(Model):
                 if not line:
                     break
 
-                parts: list[bytes] = line.rstrip(b"\b\n").split(b" ", 1)
+                line_clean: bytes = line.rstrip(b"\r\n\b")
+                parts: list[bytes] = line_clean.rsplit(b" ", 1)
                 if len(parts) != 2:
                     continue
 
-                prob: float = float(parts[1].decode(encoding="ascii"))
+                prob: float = float(parts[1].decode(encoding="ascii").strip())
                 if len(min_heap_n_most_prob) < eval_dict['n_samples']:
                     heapcy.heappush(min_heap_n_most_prob, prob, offset)
                 else:

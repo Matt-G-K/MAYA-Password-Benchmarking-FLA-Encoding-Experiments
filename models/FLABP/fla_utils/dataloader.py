@@ -1,61 +1,116 @@
+import hashlib
+import json
+import os
+import pickle
 import numpy as np
 
-from models.FLABP.fla_utils.tokenizer import Tokenizer
+from models.FLABP.fla_utils.tokenizer import BPETokenizer
 
-class DataLoader():
-    def __init__(self, train_passwords, test_passwords, max_length, params):
-        self.PASSWORD_END = '\n'
 
-        self.max_length = max_length
+class DataLoader:
+    def __init__(
+        self,
+        train_passwords,
+        test_passwords,
+        max_length,
+        params,
+        cache_dir="cache/flabp",
+    ):
+        self.max_length = int(max_length)
+        data_cfg = params.get("data", {})
+        model_cfg = params.get("model", {})
 
-        self.char_bag = params['data']['char_bag']
-        self.tokenizer = Tokenizer(self.char_bag, self.max_length, self.PASSWORD_END, padding_character=False)
+        self.char_bag = data_cfg["char_bag"]
+        target_vocab_size = model_cfg.get("bpe_vocab_size", 512)
+        self.cache_dir = cache_dir
 
-        self.train_passwords = train_passwords
-        self.test_passwords = set(test_passwords)
+        self.tokenizer = BPETokenizer(
+            char_bag=self.char_bag,
+            max_len=self.max_length,
+            target_vocab_size=target_vocab_size,
+        )
 
-    def prepare_y_data(self, y_str_list):
-        y_vec = np.zeros((len(y_str_list), self.tokenizer.vocab_size), dtype=np.bool_)
-        self.tokenizer.y_encode_into(y_vec, y_str_list)
-        return y_vec
+        self.train_passwords = list(train_passwords)
+        self.test_passwords = list(test_passwords)
 
-    def prepare_x_data(self, x_strs):
-        return self.tokenizer.encode_many(x_strs)
+        tok_cache_key = BPETokenizer.compute_cache_key(
+            train_passwords=self.train_passwords,
+            max_len=self.max_length,
+            char_bag=self.char_bag,
+            target_vocab_size=target_vocab_size,
+            pad_token=self.tokenizer.pad_token,
+            bos_token=self.tokenizer.bos_token,
+            eos_token=self.tokenizer.eos_token,
+        )
+        self.tokenizer.fit(
+            self.train_passwords,
+            cache_dir=self.cache_dir,
+            cache_key=tok_cache_key,
+        )
 
-    def prepare_data(self, data):
-        x_str = [""]
-        y_str_list = []
-        for password in data:
-            current_password = ""
-            for char in password:
-                current_password = current_password + char
-                x_str.append(current_password[:])
-                y_str_list.append(char)
-            x_str.append("")
-            y_str_list.append("\n")
+        # Pre-tokenize training passwords once (with disk cache) so epochs don't repeat BPE merges
+        self._train_encoded_passwords = self._load_or_build_encoded_train(tok_cache_key)
 
-        x_vec = self.prepare_x_data(x_str[:-1])
-        y_vec = self.prepare_y_data(y_str_list)
-        return x_vec, y_vec
+    def _encoded_train_cache_path(self, tok_cache_key):
+        h = hashlib.sha256()
+        h.update(tok_cache_key.encode("utf-8"))
+        h.update(f"|n={len(self.train_passwords)}".encode("utf-8"))
+        for pwd in self.train_passwords:
+            h.update(pwd.encode("utf-8", errors="surrogatepass"))
+            h.update(b"\n")
+        return os.path.join(self.cache_dir, f"encoded_train_{h.hexdigest()}.pkl")
+
+    def _load_or_build_encoded_train(self, tok_cache_key):
+        os.makedirs(self.cache_dir, exist_ok=True)
+        enc_path = self._encoded_train_cache_path(tok_cache_key)
+        if os.path.exists(enc_path):
+            with open(enc_path, "rb") as f:
+                return pickle.load(f)
+
+        encoded = [self.tokenizer.encode_password(pwd) for pwd in self.train_passwords]
+        tmp_path = f"{enc_path}.tmp.{os.getpid()}"
+        with open(tmp_path, "wb") as f:
+            pickle.dump(encoded, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, enc_path)
+        return encoded
+
+    def prepare_batch_from_encoded(self, encoded_batch):
+        x_seqs = []
+        y_seqs = []
+        pad_id = self.tokenizer.pad_id
+
+        for seq in encoded_batch:
+            if len(seq) < 2:
+                continue
+            # Autoregressive prefix-to-next-token pairs
+            for end_idx in range(1, len(seq)):
+                prefix = seq[:end_idx]
+                target = seq[end_idx]
+                if len(prefix) > self.max_length:
+                    prefix = prefix[-self.max_length :]
+                padded = prefix + [pad_id] * (self.max_length - len(prefix))
+                x_seqs.append(padded)
+                y_seqs.append(target)
+
+        if not x_seqs:
+            return np.empty((0, self.max_length), dtype=np.int64), np.empty(
+                (0,), dtype=np.int64
+            )
+        return np.asarray(x_seqs, dtype=np.int64), np.asarray(y_seqs, dtype=np.int64)
 
     def get_batches(self, batch_size=128, is_train=True):
-        data = self.train_passwords if is_train else self.test_passwords
+        if is_train:
+            source = self._train_encoded_passwords
+        else:
+            source = [self.tokenizer.encode_password(pwd) for pwd in self.test_passwords]
 
-        for i in range(0, len(data) - batch_size + 1, batch_size):
-            batch = [pwd for pwd in data[i:i + batch_size]]
-            x_vec, y_vec = self.prepare_data(batch)
+        for i in range(0, len(source) - batch_size + 1, batch_size):
+            batch = source[i : i + batch_size]
+            x_vec, y_vec = self.prepare_batch_from_encoded(batch)
             yield x_vec, y_vec
-
-    def get_test_size(self):
-        return len(self.test_passwords)
 
     def get_train_size(self):
         return len(self.train_passwords)
 
-    def remove_padding(self, password):
-        # bos eos and pad tokens are already removed
-        return password
-
-    def decode_password(self, password):
-        # passwords are already decoded
-        return password
+    def get_test_size(self):
+        return len(self.test_passwords)

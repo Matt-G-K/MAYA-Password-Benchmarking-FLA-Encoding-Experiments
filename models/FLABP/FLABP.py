@@ -13,8 +13,9 @@ import heapcy
 from script.test.model import Model
 
 from models.FLABP.architecture import LSTM
+from models.FLABP.fla_utils.dataloader import DataLoader
+from models.FLABP.fla_utils.tokenizer import BPETokenizer
 from models.FLABP.guesser import Guesser
-from models.FLABP.fla_utils.dataloader import *
 
 
 def get_lower_probability_threshold(n_samples):
@@ -41,10 +42,13 @@ class FLABP(Model):
 
     def load(self, file_to_load):
         try:
-            self.init_model()
             state_dicts = torch.load(file_to_load, map_location=self.device)
+            if "tokenizer_state" in state_dicts and hasattr(self, "data"):
+                self.data.tokenizer = BPETokenizer.from_state_dict(state_dicts["tokenizer_state"])
+            self.init_model()
             self.model.load_state_dict(state_dicts["model"])
-            self.optimizer.load_state_dict(state_dicts["optimizer"])
+            if "optimizer" in state_dicts and self.optimizer is not None:
+                self.optimizer.load_state_dict(state_dicts["optimizer"])
             return 1
         except Exception as e:
             print(f"Exception: {e}")
@@ -54,17 +58,22 @@ class FLABP(Model):
         self.params["eval"]["evaluation_batch_size"] = self.n_samples + 1
         lstm_hidden_size = self.params["train"]["lstm_hidden_size"]
         dense_hidden_size = self.params["train"]["dense_hidden_size"]
-        context_len = self.data.max_length
+        embedding_dim = self.params.get("train", {}).get("embedding_dim", 128)
+        context_len = getattr(self.data, "max_token_len", self.data.max_length + 1)
         vocab_size = self.data.tokenizer.vocab_size
+        pad_id = self.data.tokenizer.pad_id
 
         self.model = LSTM(
             lstm_hidden_size=lstm_hidden_size,
             dense_hidden_size=dense_hidden_size,
             vocab_size=vocab_size,
             context_len=context_len,
+            pad_id=pad_id,
+            embedding_dim=embedding_dim,
         ).to(self.device)
 
-        self.optimizer = torch.optim.Adam(self.model.parameters())
+        lr = self.params.get("train", {}).get("learning_rate", 0.001)
+        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=lr)
 
     def train_step(self, x_train, y_train):
         self.model.train()
@@ -72,7 +81,7 @@ class FLABP(Model):
 
         y_pred = self.model(x_train)
 
-        train_loss = F.cross_entropy(y_pred, y_train)
+        train_loss = F.cross_entropy(y_pred, y_train, ignore_index=self.data.tokenizer.pad_id)
         train_loss.backward()
 
         self.optimizer.step()
@@ -98,17 +107,14 @@ class FLABP(Model):
                 range(n_passwords), desc="Epoch {}/{}".format(current_epoch, epochs)
             )
 
-            n_iter = 0
-            for batch in self.data.get_batches(batch_size):
-                x_train = np.array(batch[0])
-                y_train = np.array(batch[1])
-
-                x_train = torch.tensor(x_train, dtype=torch.float32).to(self.device)
-                y_train = torch.tensor(y_train, dtype=torch.float32).to(self.device)
+            for x_batch, y_batch in self.data.get_batches(batch_size, is_train=True):
+                x_train = torch.tensor(x_batch, dtype=torch.long, device=self.device)
+                y_train = torch.tensor(y_batch, dtype=torch.long, device=self.device)
 
                 self.train_step(x_train, y_train)
                 progress_bar.update(batch_size)
-                n_iter += 1
+
+            progress_bar.close()
 
             if current_epoch % checkpoint_frequency == 0:
                 matches, _, _ = self.evaluate(n_samples=10**6, validation_mode=True)
@@ -117,6 +123,7 @@ class FLABP(Model):
                     obj = {
                         "model": self.model.state_dict(),
                         "optimizer": self.optimizer.state_dict(),
+                        "tokenizer_state": self.data.tokenizer.to_state_dict(),
                     }
                     self.save(obj)
 
@@ -130,7 +137,7 @@ class FLABP(Model):
         }
         return eval_dict
 
-    def sample(self, evaluation_batch_size, eval_dict) -> Generator[str,None,None]:
+    def sample(self, evaluation_batch_size, eval_dict) -> Generator[str, None, None] | set[str]:
         lower_probability_threshold: float = get_lower_probability_threshold(
             eval_dict["n_samples"]
         )
@@ -160,18 +167,19 @@ class FLABP(Model):
                 if not line:
                     break
 
-                parts: list[bytes] = line.rstrip(b"\b\n").split(b" ", 1)
+                line_clean: bytes = line.rstrip(b"\r\n\b")
+                parts: list[bytes] = line_clean.rsplit(b" ", 1)
                 if len(parts) != 2:
                     continue
 
-                prob: float = float(parts[1].decode(encoding="ascii"))
-                if len(min_heap_n_most_prob) < eval_dict['n_samples']:
+                prob: float = float(parts[1].decode(encoding="ascii").strip())
+                if len(min_heap_n_most_prob) < eval_dict["n_samples"]:
                     heapcy.heappush(min_heap_n_most_prob, prob, offset)
                 else:
-                    heapcy.heappushpop(min_heap_n_most_prob,prob,offset)
+                    heapcy.heappushpop(min_heap_n_most_prob, prob, offset)
 
         offsets: list[int] = []
-        
+
         print("[I] - Getting nlargest")
         for x in heapcy.nlargest(min_heap_n_most_prob, eval_dict["n_samples"]):
             offsets.append(x[1])
@@ -181,13 +189,17 @@ class FLABP(Model):
         eval_dict["tempfilename"] = temp_file_name
 
         print("[I] - Returning String Generator")
-        return heapcy.string_generator(temp_file_name, offsets)
+        gen = heapcy.string_generator(temp_file_name, offsets)
+        if evaluation_batch_size < eval_dict["n_samples"]:
+            return set(gen)
+        return gen
 
     def guessing_strategy(self, evaluation_batch_size, eval_dict):
         pass
 
     def post_sampling(self, eval_dict):
         gc.collect()
-        os.remove(eval_dict["output_file"])
-        os.remove(eval_dict["tempfilename"])
-        pass
+        for key in ("output_file", "tempfilename"):
+            path = eval_dict.get(key)
+            if path and os.path.exists(path):
+                os.remove(path)

@@ -1,20 +1,21 @@
+import gc
+import gzip
 import os
+import shutil
+import tempfile
 from typing import Generator
+
+import heapcy
+import numpy as np
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
-import heapq
-import gc
-import gzip
-import tempfile
-import shutil
-import heapcy
 
-from script.test.model import Model
 
 from models.FLATF.architecture import LSTM
+from models.FLATF.fla_utils.dataloader import DataLoader
 from models.FLATF.guesser import Guesser
-from models.FLATF.fla_utils.dataloader import *
+from script.test.model import Model
 
 
 def get_lower_probability_threshold(n_samples):
@@ -100,11 +101,8 @@ class FLATF(Model):
 
             n_iter = 0
             for batch in self.data.get_batches(batch_size):
-                x_train = np.array(batch[0])
-                y_train = np.array(batch[1])
-
-                x_train = torch.tensor(x_train, dtype=torch.float32).to(self.device)
-                y_train = torch.tensor(y_train, dtype=torch.float32).to(self.device)
+                x_train = torch.tensor(batch[0], dtype=torch.float32, device=self.device)
+                y_train = torch.tensor(batch[1], dtype=torch.float32, device=self.device)
 
                 self.train_step(x_train, y_train)
                 progress_bar.update(batch_size)
@@ -130,7 +128,7 @@ class FLATF(Model):
         }
         return eval_dict
 
-    def sample(self, evaluation_batch_size, eval_dict) -> Generator[str,None,None]:
+    def sample(self, evaluation_batch_size, eval_dict) -> Generator[str, None, None]:
         lower_probability_threshold: float = get_lower_probability_threshold(
             eval_dict["n_samples"]
         )
@@ -160,18 +158,19 @@ class FLATF(Model):
                 if not line:
                     break
 
-                parts: list[bytes] = line.rstrip(b"\b\n").split(b" ", 1)
+                line_clean: bytes = line.rstrip(b"\r\n\b")
+                parts: list[bytes] = line_clean.rsplit(b" ", 1)
                 if len(parts) != 2:
                     continue
 
-                prob: float = float(parts[1].decode(encoding="ascii"))
-                if len(min_heap_n_most_prob) < eval_dict['n_samples']:
+                prob: float = float(parts[1].decode(encoding="ascii").strip())
+                if len(min_heap_n_most_prob) < eval_dict["n_samples"]:
                     heapcy.heappush(min_heap_n_most_prob, prob, offset)
                 else:
-                    heapcy.heappushpop(min_heap_n_most_prob,prob,offset)
+                    heapcy.heappushpop(min_heap_n_most_prob, prob, offset)
 
         offsets: list[int] = []
-        
+
         print("[I] - Getting nlargest")
         for x in heapcy.nlargest(min_heap_n_most_prob, eval_dict["n_samples"]):
             offsets.append(x[1])
@@ -188,6 +187,7 @@ class FLATF(Model):
 
     def post_sampling(self, eval_dict):
         gc.collect()
-        os.remove(eval_dict["output_file"])
-        os.remove(eval_dict["tempfilename"])
-        pass
+        if os.path.exists(eval_dict["output_file"]):
+            os.remove(eval_dict["output_file"])
+        if "tempfilename" in eval_dict and os.path.exists(eval_dict["tempfilename"]):
+            os.remove(eval_dict["tempfilename"])

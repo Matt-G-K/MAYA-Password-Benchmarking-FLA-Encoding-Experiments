@@ -1,167 +1,124 @@
-import numpy
-import torch
-import numpy as np
-import torch.nn.functional as F
 import gzip
+import numpy as np
+import torch
+import torch.nn.functional as F
 
-class Guesser():
+
+class Guesser:
     def __init__(self, model, params, data, lower_probability_threshold, output_file, device):
         self.model = model
         self.data = data
-        self.max_len = self.data.max_length
+        self.tokenizer = data.tokenizer
+        self.max_len = data.max_length
+        self.max_token_len = data.max_token_len
         self.params = params
         self.lower_probability_threshold = lower_probability_threshold
-        self.chunk_size_guesser = self.params['eval']['chunk_size_guesser']
+        self.chunk_size_guesser = params["eval"]["chunk_size_guesser"]
         self.n_generated_passwords = 0
-        self.generated_passwords = []
-        self.PASSWORD_END = '\n'
-        self.pwd_end_idx = self.data.tokenizer.char_indices[self.PASSWORD_END]
+        
         self.output_file = output_file
         self.device = device
+        self.allowed_chars = set(data.char_bag)
 
-    def generate(self, x_data):
+        self.eos_id = self.tokenizer.eos_id
+        self.bos_id = self.tokenizer.bos_id
+        self.pad_id = self.tokenizer.pad_id
+
+    def generate(self, x_token_ids):
         self.model.eval()
         with torch.no_grad():
-            output = self.model(x_data)
-            output = F.softmax(output, dim=1)
-            output = np.array(output.to("cpu"), dtype=numpy.float64)
-        return output
+            logits = self.model(x_token_ids)
+            probs = F.softmax(logits, dim=-1)
+            probs_np = probs.detach().cpu().numpy().astype(np.float64)
+        return probs_np
 
-    def encode_passwords(self, astring_list):
-        max_len = self.max_len
-        x_data = []
+    def _is_valid_password(self, pwd):
+        if not pwd:
+            return False
+        if len(pwd) < 4 or len(pwd) > self.max_len:
+            return False
+        return all(c in self.allowed_chars for c in pwd)
 
-        for password in astring_list:
-            current_password = []
-
-            for char in password:
-                encoded_char = self.data.charmap[char]
-                current_password.append(encoded_char)
-
-            while len(current_password) < max_len:
-                current_password.append(0)
-
-            x_data.append(current_password)
-
-        x_data = torch.tensor(np.array(x_data), dtype=torch.long).to(self.device)
-        x_data = F.one_hot(x_data, self.data.charmap_size).to(self.device).to(torch.float32)
-        return x_data
-
-    def relevel_prediction(self, preds, astring):
-        if isinstance(astring, tuple):
-            astring_joined_len = sum(map(len, astring))
-        else:
-            astring_joined_len = 0
-        if not self.pwd_is_valid(astring):
-            preds[self.data.tokenizer.char_indices[self.PASSWORD_END]] = 0
-        elif len(astring) == self.max_len or (
-                isinstance(astring, tuple) and
-                astring_joined_len == self.max_len):
-            multiply = np.zeros(len(preds))
-            multiply[self.pwd_end_idx] = 1
-            preds[self.pwd_end_idx] = 1
-            preds = np.multiply(preds, multiply, preds)
-
-        sum_per = sum(preds)
-        for i, v in enumerate(preds):
-            preds[i] = v / sum_per
-
-    def pwd_is_valid(self, pwd):
-        if isinstance(pwd, tuple):
-            pwd = ''.join(pwd)
-        pwd = pwd.strip(self.PASSWORD_END)
-        answer = (all(map(lambda c: c in self.data.char_bag, pwd)) and
-                  len(pwd) <= self.max_len and
-                  len(pwd) >= 4)
-        return answer
-
-    def relevel_prediction_many(self, pred_list, str_list):
-        if (self.pwd_is_valid(str_list[0]) and len(str_list[0]) != self.max_len):
+    def _emit_if_valid(self, token_seq, prob, file_buffer):
+        if prob < self.lower_probability_threshold:
             return
-        for i, pred_item in enumerate(pred_list):
-            self.relevel_prediction(pred_item[0], str_list[i])
+        pwd = self.tokenizer.decode_ids(token_seq)
+        if self._is_valid_password(pwd):
+            file_buffer.append(f"{pwd} {prob}\n")
+            self.n_generated_passwords += 1
 
-    def conditional_probs_many(self, astring_list):
-        x_data = self.data.tokenizer.encode_many(astring_list)
-        x_data = torch.tensor(np.array(x_data), dtype=torch.float32).to(self.device)
+    def conditional_probs_many(self, prefix_seqs):
+        x_np = self.tokenizer.encode_prefix_batch(prefix_seqs, self.max_token_len)
+        x_tensor = torch.tensor(x_np, dtype=torch.long, device=self.device)
+        return self.generate(x_tensor)
 
-        answer = self.generate(x_data)
-        if len(answer.shape) == 2:
-            answer = np.expand_dims(answer, axis=1)
+    def next_nodes(self, token_seq, prob, pred_probs, file_buffer):
+        total_preds = pred_probs * prob
 
-        assert answer.shape == (len(astring_list), 1, self.data.tokenizer.vocab_size)
-
-        self.relevel_prediction_many(answer, astring_list)
-        return answer
-
-    def next_nodes(self, astring, prob, prediction, file_buffer):
-        total_preds = prediction * prob
-        max_len = self.max_len
-        if len(astring) + 1 > max_len:
-            prob_end = total_preds[self.pwd_end_idx]
-            if prob_end >= self.lower_probability_threshold:
-                file_buffer.append(f"{astring} {prob_end}\n")
-                self.n_generated_passwords += 1
+        # If token sequence reached max_token_len, emit if EOS probability passes cutoff
+        if len(token_seq) >= self.max_token_len:
+            eos_prob = float(total_preds[self.eos_id])
+            self._emit_if_valid(token_seq, eos_prob, file_buffer)
             return []
 
-        indexes = np.arange(len(total_preds))
-        above_cutoff = total_preds >= self.lower_probability_threshold
-        above_indices = indexes[above_cutoff]
-        probs_above = total_preds[above_cutoff]
-        answer = []
-        for i, chain_prob in enumerate(probs_above):
-            char = self.data.tokenizer.char_list[above_indices[i]]
-            if char == self.PASSWORD_END:
-                file_buffer.append(f"{astring} {chain_prob}\n")
-                self.n_generated_passwords += 1
+        above_indices = np.flatnonzero(total_preds >= self.lower_probability_threshold)
+        next_nodes_list = []
+
+        for idx in above_indices:
+            tok_id = int(idx)
+            chain_prob = float(total_preds[tok_id])
+
+            if tok_id in (self.pad_id, self.bos_id):
+                continue
+
+            if tok_id == self.eos_id:
+                self._emit_if_valid(token_seq, chain_prob, file_buffer)
             else:
-                chain_pass = astring + char
-                answer.append((chain_pass, chain_prob))
-        return answer
+                next_seq = token_seq + [tok_id]
+                decoded_so_far = self.tokenizer.decode_ids(next_seq)
+                if len(decoded_so_far) <= self.max_len:
+                    next_nodes_list.append((next_seq, chain_prob))
 
-    def batch_prob(self, prefixes):
-        return self.conditional_probs_many(prefixes)
-
-    def extract_pwd_from_node(self, node_list):
-        return map(lambda x: x[0], node_list)
+        return next_nodes_list
 
     def super_node_recur(self, node_list, file):
-        if len(node_list) == 0:
+        if not node_list:
             return
-        pwds_list = list(self.extract_pwd_from_node(node_list))
-        predictions = self.batch_prob(pwds_list)
+
+        prefix_seqs = [node[0] for node in node_list]
+        predictions = self.conditional_probs_many(prefix_seqs)
+
         node_batch = []
         file_buffer = []
-        for i, cur_node in enumerate(node_list):
-            astring, prob = cur_node
-            for next_node in self.next_nodes(astring, prob, predictions[i][0], file_buffer):
+
+        for i, (token_seq, prob) in enumerate(node_list):
+            for next_node in self.next_nodes(token_seq, prob, predictions[i], file_buffer):
                 node_batch.append(next_node)
                 if len(node_batch) == self.chunk_size_guesser:
                     self.super_node_recur(node_batch, file)
                     node_batch = []
 
-            if len(file_buffer) >= 1000000:
+            if len(file_buffer) >= 1_000_000:
                 file.writelines(file_buffer)
                 file_buffer.clear()
 
-        if len(file_buffer) > 0:
+        if file_buffer:
             file.writelines(file_buffer)
             file_buffer.clear()
 
-        if len(node_batch) > 0:
+        if node_batch:
             self.super_node_recur(node_batch, file)
-            node_batch = []
 
-    def _recur(self, file, astring='', prob=1):
-        self.super_node_recur([(astring, prob)], file)
 
-    def starting_node(self, default_value):
-        return default_value
+    def _recur(self, file, start_seq, start_prob):
+        self.super_node_recur([(start_seq, start_prob)], file)
 
-    def guess(self, astring='', prob=1):
-        with gzip.open(self.output_file, 'at') as file:
-            self._recur(file, self.starting_node(astring), prob)
+    def guess(self, start_seq=None, prob=1.0):
+        initial_seq = [] if start_seq is None else list(start_seq)
+        with gzip.open(self.output_file, "at", encoding="utf-8") as file:
+            self._recur(file, initial_seq, prob)
 
-    def complete_guessing(self, start='', start_prob=1):
-        self.guess(start, start_prob)
+    def complete_guessing(self, start_seq=None, start_prob=1.0):
+        self.guess(start_seq, start_prob)
         return self.n_generated_passwords
+    
