@@ -27,12 +27,37 @@ class Guesser:
             tid for tid in (self.eos_id, self.bos_id, self.pad_id) if tid is not None
         }
 
+        # Cache single-token decoded lengths and full sequence decoded strings
+        self._token_len_cache: dict[int, int] = {}
+        self._seq_str_cache: dict[tuple[int, ...], str] = {(): ""}
+
+    def _get_token_decoded_len(self, tok_id: int) -> int:
+        cached = self._token_len_cache.get(tok_id)
+        if cached is not None:
+            return cached
+        # Measure incremental length added by a single token relative to empty context
+        tok_str = self.tokenizer.decode_ids([tok_id])
+        length = len(tok_str)
+        self._token_len_cache[tok_id] = length
+        return length
+
+    def _get_decoded_str(self, token_seq: list[int]) -> str:
+        key = tuple(token_seq)
+        cached = self._seq_str_cache.get(key)
+        if cached is not None:
+            return cached
+        decoded = self.tokenizer.decode_ids(token_seq)
+        # Bound cache memory so long runs do not grow unbounded
+        if len(self._seq_str_cache) < 250_000:
+            self._seq_str_cache[key] = decoded
+        return decoded
+
     def generate(self, x_token_ids):
         self.model.eval()
         with torch.no_grad():
             logits = self.model(x_token_ids)
             probs = F.softmax(logits, dim=-1)
-            probs_np = probs.detach().cpu().numpy().astype(np.float64)
+            probs_np = probs.detach().cpu().numpy()
         return probs_np
 
     def _is_valid_password(self, pwd):
@@ -45,7 +70,7 @@ class Guesser:
     def _emit_if_valid(self, token_seq, prob, file_buffer):
         if prob < self.lower_probability_threshold:
             return
-        pwd = self.tokenizer.decode_ids(token_seq)
+        pwd = self._get_decoded_str(token_seq)
         if self._is_valid_password(pwd):
             file_buffer.append(f"{pwd} {prob}\n")
             self.n_generated_passwords += 1
@@ -55,8 +80,8 @@ class Guesser:
         x_tensor = torch.tensor(x_np, dtype=torch.long, device=self.device)
         return self.generate(x_tensor)
 
-    def next_nodes(self, token_seq, prob, pred_probs, file_buffer):
-        total_preds = pred_probs * prob
+    def next_nodes(self, token_seq, prob, pred_probs, file_buffer, approx_len=0):
+        total_preds = pred_probs.astype(np.float64, copy=False) * prob
 
         if len(token_seq) >= self.max_token_len:
             if self.eos_id is not None and self.eos_id < len(total_preds):
@@ -77,10 +102,13 @@ class Guesser:
             if self.eos_id is not None and tok_id == self.eos_id:
                 self._emit_if_valid(token_seq, chain_prob, file_buffer)
             else:
-                next_seq = token_seq + [tok_id]
-                decoded_so_far = self.tokenizer.decode_ids(next_seq)
-                if len(decoded_so_far) <= self.max_len:
-                    next_nodes_list.append((next_seq, chain_prob))
+                # Fast upper-bound length check before calling full BPE detokenizer
+                est_len = approx_len + self._get_token_decoded_len(tok_id)
+                if est_len <= self.max_len + 2:
+                    next_seq = token_seq + [tok_id]
+                    exact_len = len(self._get_decoded_str(next_seq))
+                    if exact_len <= self.max_len:
+                        next_nodes_list.append((next_seq, chain_prob, exact_len))
 
         return next_nodes_list
 
@@ -94,8 +122,12 @@ class Guesser:
         node_batch = []
         file_buffer = []
 
-        for i, (token_seq, prob) in enumerate(node_list):
-            for next_node in self.next_nodes(token_seq, prob, predictions[i], file_buffer):
+        for i, item in enumerate(node_list):
+            token_seq, prob = item[0], item[1]
+            approx_len = item[2] if len(item) > 2 else len(self._get_decoded_str(token_seq))
+            for next_node in self.next_nodes(
+                token_seq, prob, predictions[i], file_buffer, approx_len=approx_len
+            ):
                 node_batch.append(next_node)
                 if len(node_batch) == self.chunk_size_guesser:
                     self.super_node_recur(node_batch, file)
@@ -113,7 +145,7 @@ class Guesser:
             self.super_node_recur(node_batch, file)
 
     def _recur(self, file, start_seq, start_prob):
-        self.super_node_recur([(start_seq, start_prob)], file)
+        self.super_node_recur([(start_seq, start_prob, 0)], file)
 
     def guess(self, start_seq=None, prob=1.0):
         # Match encode_password convention: pass [bos_id] only if encode_password prepends bos_id
