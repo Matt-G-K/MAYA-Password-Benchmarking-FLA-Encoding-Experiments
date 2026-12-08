@@ -27,3 +27,18 @@ fla:
   class_name: FLA
   path_to_class: models.FLA.FLA
   path_to_config: ./models/FLA/CONF/config.yaml
+
+flabp:
+  class_name: FLABP
+  path_to_class: models.FLABP.FLABP
+  path_to_config: ./models/FLABP/CONF/config.yaml
+
+flatf:
+  class_name: FLATF
+  path_to_class: models.FLATF.FLATF
+  path_to_config: ./models/FLATF/CONF/config.yaml
+
+flaus:
+  class_name: FLAUS
+  path_to_class: models.FLAUS.FLAUS
+  path_to_config: ./models/FLAUS/CONF/config.yaml

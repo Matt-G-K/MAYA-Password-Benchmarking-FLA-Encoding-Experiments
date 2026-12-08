@@ -18,13 +18,6 @@ rq1: #How Do Different Settings Influence Models Performance?
           - 2500000
           - 5000000
           - 7500000
-          - 10000000
-          - 25000000
-          - 50000000
-          - 75000000
-          - 100000000
-          - 250000000
-          - 500000000
 
     pre_split_params:
 
