@@ -1,8 +1,10 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from functools import lru_cache
 import hashlib
 import json
 import os
+import numpy as np
 
 
 def _count_password_chunk(args):
@@ -74,9 +76,26 @@ class BPETokenizer:
         self.id_to_token = {i: t for t, i in self.token_to_id.items()}
 
     def _rebuild_lookups(self):
-        self.id_to_token = {i: t for t, i in self.token_to_id.items()}
+        self.id_to_token = {i: t for i, t in self.token_to_id.items()}
         self._merge_rank = {pair: i for i, pair in enumerate(self.merges)}
+        self._special_id_set = {
+            tid for tid in (self.pad_id, self.bos_id, self.eos_id) if tid is not None
+        }
         self._seq_cache.clear()
+        self._decode_tuple_cached.cache_clear()
+
+    @lru_cache(maxsize=262_144)
+    def _decode_tuple_cached(self, token_tuple, strip_special=True):
+        special_ids = self._special_id_set
+        id_to_token = self.id_to_token
+        chars = []
+        for tid in token_tuple:
+            if strip_special and tid in special_ids:
+                continue
+            tok = id_to_token.get(tid)
+            if tok is not None:
+                chars.append(tok)
+        return "".join(chars)
 
     @property
     def pad_id(self):
@@ -364,15 +383,24 @@ class BPETokenizer:
         return [self.bos_id] + subword_ids + [self.eos_id]
 
     def decode_ids(self, token_ids, strip_special=True):
-        special_ids = {self.pad_id, self.bos_id, self.eos_id}
-        chars = []
-        for tid in token_ids:
-            if strip_special and tid in special_ids:
-                continue
-            tok = self.id_to_token.get(tid)
-            if tok is not None:
-                chars.append(tok)
-        return "".join(chars)
+        if not hasattr(self, "_special_id_set"):
+            self._special_id_set = {
+                tid for tid in (self.pad_id, self.bos_id, self.eos_id) if tid is not None
+            }
+        if isinstance(token_ids, tuple):
+            return self._decode_tuple_cached(token_ids, strip_special)
+        try:
+            return self._decode_tuple_cached(tuple(token_ids), strip_special)
+        except TypeError:
+            special_ids = self._special_id_set
+            chars = []
+            for tid in token_ids:
+                if strip_special and tid in special_ids:
+                    continue
+                tok = self.id_to_token.get(tid)
+                if tok is not None:
+                    chars.append(tok)
+            return "".join(chars)
 
     def encode_prefix_batch(self, prefix_seqs, max_len=None):
         seq_len = int(self.max_len if max_len is None else max_len)

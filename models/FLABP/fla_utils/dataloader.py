@@ -51,8 +51,6 @@ class DataLoader:
             num_workers=num_workers,
             chunk_size=chunk_size,
         )
-
-        # Cache pre-encoded training token sequences once per dataset/tokenizer config
         self._train_encoded_passwords = self._load_or_build_encoded_train(tok_cache_key)
 
     @property
@@ -91,6 +89,7 @@ class DataLoader:
         x_seqs = []
         y_seqs = []
         pad_id = self.tokenizer.pad_id
+        seq_width = self.max_token_len
 
         for seq in encoded_batch:
             if len(seq) < 2:
@@ -98,24 +97,24 @@ class DataLoader:
             for end_idx in range(1, len(seq)):
                 prefix = seq[:end_idx]
                 target = seq[end_idx]
-                if len(prefix) > self.max_length:
-                    prefix = prefix[-self.max_length :]
-                padded = prefix + [pad_id] * (self.max_length - len(prefix))
+                if len(prefix) > seq_width:
+                    prefix = prefix[-seq_width:]
+                padded = prefix + [pad_id] * (seq_width - len(prefix))
                 x_seqs.append(padded)
                 y_seqs.append(target)
 
         if not x_seqs:
-            return np.empty((0, self.max_length), dtype=np.int64), np.empty(
+            return np.empty((0, seq_width), dtype=np.int64), np.empty(
                 (0,), dtype=np.int64
             )
         return np.asarray(x_seqs, dtype=np.int64), np.asarray(y_seqs, dtype=np.int64)
 
     def get_batches(self, batch_size=128, is_train=True):
-        if is_train:
-            source = self._train_encoded_passwords
-        else:
-            source = [self.tokenizer.encode_password(pwd) for pwd in self.test_passwords]
-
+        source = (
+            self._train_encoded_passwords
+            if is_train
+            else [self.tokenizer.encode_password(pwd) for pwd in self.test_passwords]
+        )
         for i in range(0, len(source) - batch_size + 1, batch_size):
             batch = source[i : i + batch_size]
             x_vec, y_vec = self.prepare_batch_from_encoded(batch)

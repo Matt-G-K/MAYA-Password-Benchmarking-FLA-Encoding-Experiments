@@ -138,9 +138,15 @@ class FLABP(Model):
         return eval_dict
 
     def sample(self, evaluation_batch_size, eval_dict) -> Generator[str, None, None] | set[str]:
-        lower_probability_threshold: float = get_lower_probability_threshold(
-            eval_dict["n_samples"]
-        )
+        import time
+
+        t_start = time.perf_counter()
+        n_samples = int(eval_dict["n_samples"])
+        lower_probability_threshold: float = get_lower_probability_threshold(n_samples)
+
+        os.makedirs(os.path.dirname(os.path.abspath(eval_dict["output_file"])), exist_ok=True)
+
+        t0 = time.perf_counter()
         guesser = Guesser(
             model=self.model,
             params=self.params,
@@ -150,47 +156,71 @@ class FLABP(Model):
             device=self.device,
         )
         n_gen: int = guesser.complete_guessing()
+        t_guess = time.perf_counter() - t0
+        print(f"[I] - Generated {n_gen} passwords in {t_guess:.2f}s (thresh={lower_probability_threshold})", flush=True)
 
-        print(f"[I] - Generated {n_gen} passwords")
-        print("[I] - Creating Temporary file")
-        with tempfile.NamedTemporaryFile(delete=False) as tmpfile:
-            with gzip.open(eval_dict["output_file"]) as fopen:
-                shutil.copyfileobj(fopen, tmpfile)
-                temp_file_name: str = tmpfile.name
+        t0 = time.perf_counter()
+        print("[I] - Creating Temporary file", flush=True)
+        tmpfile = tempfile.NamedTemporaryFile(delete=False)
+        temp_file_name: str = tmpfile.name
+        try:
+            with gzip.open(eval_dict["output_file"], "rb") as fopen, tmpfile:
+                shutil.copyfileobj(fopen, tmpfile, length=1024 * 1024)
+        finally:
+            if not tmpfile.closed:
+                tmpfile.close()
+        t_decomp = time.perf_counter() - t0
+        print(f"[I] - Decompressed temp file in {t_decomp:.2f}s", flush=True)
 
-        print("[I] - Opening Temporary file")
-        with open(temp_file_name, "rb") as f_open:
-            min_heap_n_most_prob: heapcy.Heap = heapcy.Heap(eval_dict["n_samples"])
+        t0 = time.perf_counter()
+        print("[I] - Opening Temporary file", flush=True)
+        min_heap_n_most_prob: heapcy.Heap = heapcy.Heap(n_samples)
+        heappush = heapcy.heappush
+        heappushpop = heapcy.heappushpop
+        has_cap = n_samples > 0
+
+        with open(temp_file_name, "rb", buffering=1024 * 1024) as f_open:
+            readline = f_open.readline
+            tell = f_open.tell
             while True:
-                offset: int = f_open.tell()
-                line: bytes = f_open.readline()
+                offset: int = tell()
+                line: bytes = readline()
                 if not line:
                     break
 
-                line_clean: bytes = line.rstrip(b"\r\n\b")
-                parts: list[bytes] = line_clean.rsplit(b" ", 1)
-                if len(parts) != 2:
+                line_clean: bytes = line.rstrip(b"\r\n\b ")
+                if not line_clean:
+                    continue
+                sep_idx: int = line_clean.rfind(b" ")
+                if sep_idx == -1:
                     continue
 
-                prob: float = float(parts[1].decode(encoding="ascii").strip())
-                if len(min_heap_n_most_prob) < eval_dict["n_samples"]:
-                    heapcy.heappush(min_heap_n_most_prob, prob, offset)
+                prob: float = float(line_clean[sep_idx + 1 :])
+                if not has_cap:
+                    continue
+                if len(min_heap_n_most_prob) < n_samples:
+                    heappush(min_heap_n_most_prob, prob, offset)
                 else:
-                    heapcy.heappushpop(min_heap_n_most_prob, prob, offset)
+                    heappushpop(min_heap_n_most_prob, prob, offset)
+        t_heap = time.perf_counter() - t0
+        print(f"[I] - Heap scan finished in {t_heap:.2f}s", flush=True)
 
-        offsets: list[int] = []
-
-        print("[I] - Getting nlargest")
-        for x in heapcy.nlargest(min_heap_n_most_prob, eval_dict["n_samples"]):
-            offsets.append(x[1])
-
+        t0 = time.perf_counter()
+        print("[I] - Getting nlargest", flush=True)
+        offsets: list[int] = [x[1] for x in heapcy.nlargest(min_heap_n_most_prob, n_samples)]
         del min_heap_n_most_prob
+        gc.collect()
+        t_nlargest = time.perf_counter() - t0
+        print(
+            f"[I] - nlargest finished in {t_nlargest:.2f}s | total sample={time.perf_counter() - t_start:.2f}s",
+            flush=True,
+        )
 
         eval_dict["tempfilename"] = temp_file_name
 
-        print("[I] - Returning String Generator")
+        print("[I] - Returning String Generator", flush=True)
         gen = heapcy.string_generator(temp_file_name, offsets)
-        if evaluation_batch_size < eval_dict["n_samples"]:
+        if evaluation_batch_size < n_samples:
             return set(gen)
         return gen
 
