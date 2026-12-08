@@ -1,5 +1,4 @@
 import hashlib
-import json
 import os
 import pickle
 import numpy as np
@@ -15,8 +14,11 @@ class DataLoader:
         max_length,
         params,
         cache_dir="cache/flabp",
+        num_workers=4,
+        chunk_size=250_000,
     ):
         self.max_length = int(max_length)
+        self.max_token_len = self.max_length + 1
         data_cfg = params.get("data", {})
         model_cfg = params.get("model", {})
 
@@ -46,10 +48,16 @@ class DataLoader:
             self.train_passwords,
             cache_dir=self.cache_dir,
             cache_key=tok_cache_key,
+            num_workers=num_workers,
+            chunk_size=chunk_size,
         )
 
-        # Pre-tokenize training passwords once (with disk cache) so epochs don't repeat BPE merges
+        # Cache pre-encoded training token sequences once per dataset/tokenizer config
         self._train_encoded_passwords = self._load_or_build_encoded_train(tok_cache_key)
+
+    @property
+    def vocab_size(self):
+        return self.tokenizer.vocab_size
 
     def _encoded_train_cache_path(self, tok_cache_key):
         h = hashlib.sha256()
@@ -67,11 +75,16 @@ class DataLoader:
             with open(enc_path, "rb") as f:
                 return pickle.load(f)
 
-        encoded = [self.tokenizer.encode_password(pwd) for pwd in self.train_passwords]
+        print(f"[I] - Encoding {len(self.train_passwords)} training passwords into cache...")
+        unique_pwds = list(dict.fromkeys(self.train_passwords))
+        encoded_map = {pwd: self.tokenizer.encode_password(pwd) for pwd in unique_pwds}
+        encoded = [encoded_map[pwd] for pwd in self.train_passwords]
+
         tmp_path = f"{enc_path}.tmp.{os.getpid()}"
         with open(tmp_path, "wb") as f:
             pickle.dump(encoded, f, protocol=pickle.HIGHEST_PROTOCOL)
         os.replace(tmp_path, enc_path)
+        print(f"[I] - Saved encoded training cache to {enc_path}")
         return encoded
 
     def prepare_batch_from_encoded(self, encoded_batch):
@@ -82,7 +95,6 @@ class DataLoader:
         for seq in encoded_batch:
             if len(seq) < 2:
                 continue
-            # Autoregressive prefix-to-next-token pairs
             for end_idx in range(1, len(seq)):
                 prefix = seq[:end_idx]
                 target = seq[end_idx]

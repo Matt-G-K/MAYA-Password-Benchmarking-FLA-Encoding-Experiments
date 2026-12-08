@@ -1,7 +1,37 @@
+from collections import Counter, defaultdict
+from concurrent.futures import ProcessPoolExecutor
 import hashlib
 import json
 import os
-from collections import Counter
+
+
+def _count_password_chunk(args):
+    """Top-level worker function required for Windows multiprocessing spawn."""
+    chunk, allowed_list = args
+    allowed = set(allowed_list)
+    local_counts = Counter(chunk)
+    filtered_freqs = Counter()
+    for pwd, freq in local_counts.items():
+        filtered = tuple(ch for ch in pwd if ch in allowed)
+        if len(filtered) >= 2:
+            filtered_freqs[filtered] += freq
+    return filtered_freqs
+
+
+def count_sequences_parallel(train_passwords, char_bag, num_workers=4, chunk_size=250_000):
+    """Filter and count sequences across multiple processes."""
+    if not train_passwords:
+        return Counter()
+
+    chunks = [
+        (train_passwords[i : i + chunk_size], char_bag)
+        for i in range(0, len(train_passwords), chunk_size)
+    ]
+    total_freqs = Counter()
+    with ProcessPoolExecutor(max_workers=num_workers) as executor:
+        for partial in executor.map(_count_password_chunk, chunks):
+            total_freqs.update(partial)
+    return total_freqs
 
 
 class BPETokenizer:
@@ -116,7 +146,6 @@ class BPETokenizer:
         bos_token="<BOS>",
         eos_token="<EOS>",
     ):
-        # Hash password contents + order + tokenizer config so splits/configs never collide
         h = hashlib.sha256()
         meta = {
             "max_len": int(max_len),
@@ -159,7 +188,14 @@ class BPETokenizer:
                 i += 1
         return tuple(out)
 
-    def fit(self, train_passwords, cache_dir=None, cache_key=None):
+    def fit(
+        self,
+        train_passwords,
+        cache_dir=None,
+        cache_key=None,
+        num_workers=1,
+        chunk_size=250_000,
+    ):
         cache_path = None
         if cache_dir and cache_key:
             cache_path = os.path.join(cache_dir, f"bpe_{cache_key}.json")
@@ -178,32 +214,117 @@ class BPETokenizer:
 
         self._init_base_vocab()
         self.merges = []
+
+        # Local integer vocab tables for fast inner-loop merging
+        tok_to_id = dict(self.token_to_id)
+        id_to_tok = {i: t for t, i in tok_to_id.items()}
+        next_id = len(tok_to_id)
+
         allowed = set(self.char_bag)
 
-        word_freqs = Counter()
-        for pwd in train_passwords:
-            filtered = tuple(c for c in pwd if c in allowed)
-            if filtered:
-                word_freqs[filtered] += 1
+        if num_workers and num_workers > 1 and len(train_passwords) >= chunk_size:
+            filtered_char_freqs = count_sequences_parallel(
+                train_passwords=train_passwords,
+                char_bag=self.char_bag,
+                num_workers=num_workers,
+                chunk_size=chunk_size,
+            )
+            seq_freq_map = Counter()
+            for filtered_chars, freq in filtered_char_freqs.items():
+                ids = tuple(tok_to_id[c] for c in filtered_chars if c in tok_to_id)
+                if len(ids) >= 2:
+                    seq_freq_map[ids] += freq
+        else:
+            raw_counts = Counter(train_passwords)
+            seq_freq_map = Counter()
+            for pwd, freq in raw_counts.items():
+                ids = tuple(tok_to_id[c] for c in pwd if c in allowed and c in tok_to_id)
+                if len(ids) >= 2:
+                    seq_freq_map[ids] += freq
 
-        while len(self.token_to_id) < self.target_vocab_size:
-            pair_counts = self._get_pair_counts(word_freqs)
-            if not pair_counts:
-                break
+        if not seq_freq_map:
+            self.token_to_id = tok_to_id
+            self._rebuild_lookups()
+            if cache_path is not None:
+                self.save_cache(cache_path)
+            return self
+
+        seqs = [list(seq) for seq in seq_freq_map.keys()]
+        weights = list(seq_freq_map.values())
+
+        pair_counts = Counter()
+        pair_to_seqs = defaultdict(set)
+
+        for seq_idx, seq in enumerate(seqs):
+            w = weights[seq_idx]
+            for i in range(len(seq) - 1):
+                pair = (seq[i], seq[i + 1])
+                pair_counts[pair] += w
+                pair_to_seqs[pair].add(seq_idx)
+
+        def _remove_seq_pairs(seq_idx):
+            seq = seqs[seq_idx]
+            w = weights[seq_idx]
+            for i in range(len(seq) - 1):
+                p = (seq[i], seq[i + 1])
+                pair_counts[p] -= w
+                if pair_counts[p] <= 0:
+                    del pair_counts[p]
+                s = pair_to_seqs.get(p)
+                if s is not None:
+                    s.discard(seq_idx)
+                    if not s:
+                        del pair_to_seqs[p]
+
+        def _add_seq_pairs(seq_idx):
+            seq = seqs[seq_idx]
+            w = weights[seq_idx]
+            for i in range(len(seq) - 1):
+                p = (seq[i], seq[i + 1])
+                pair_counts[p] += w
+                pair_to_seqs[p].add(seq_idx)
+
+        while len(tok_to_id) < self.target_vocab_size and pair_counts:
             best_pair, best_freq = pair_counts.most_common(1)[0]
             if best_freq < 2:
                 break
 
-            merged_tok = best_pair[0] + best_pair[1]
-            self.merges.append(best_pair)
-            if merged_tok not in self.token_to_id:
-                self.token_to_id[merged_tok] = len(self.token_to_id)
+            a_id, b_id = best_pair
+            merged_str = id_to_tok[a_id] + id_to_tok[b_id]
+            if merged_str in tok_to_id:
+                merged_id = tok_to_id[merged_str]
+            else:
+                merged_id = next_id
+                next_id += 1
+                tok_to_id[merged_str] = merged_id
+                id_to_tok[merged_id] = merged_str
 
-            updated_freqs = Counter()
-            for seq, freq in word_freqs.items():
-                updated_freqs[self._merge_pair_in_seq(seq, best_pair)] += freq
-            word_freqs = updated_freqs
+            self.merges.append((id_to_tok[a_id], id_to_tok[b_id]))
 
+            affected_indices = list(pair_to_seqs.get(best_pair, ()))
+            for seq_idx in affected_indices:
+                seq = seqs[seq_idx]
+                if len(seq) < 2:
+                    continue
+
+                _remove_seq_pairs(seq_idx)
+
+                merged_seq = []
+                i = 0
+                n = len(seq)
+                while i < n:
+                    if i + 1 < n and seq[i] == a_id and seq[i + 1] == b_id:
+                        merged_seq.append(merged_id)
+                        i += 2
+                    else:
+                        merged_seq.append(seq[i])
+                        i += 1
+
+                seqs[seq_idx] = merged_seq
+                if len(merged_seq) >= 2:
+                    _add_seq_pairs(seq_idx)
+
+        self.token_to_id = tok_to_id
         self._rebuild_lookups()
 
         if cache_path is not None:
@@ -221,7 +342,6 @@ class BPETokenizer:
         symbols = list(filtered)
         if self._merge_rank and len(symbols) >= 2:
             while len(symbols) >= 2:
-                # Find highest-priority (lowest rank) adjacent pair present in symbols
                 best_pos = -1
                 best_rank = None
                 for i in range(len(symbols) - 1):
@@ -253,3 +373,23 @@ class BPETokenizer:
             if tok is not None:
                 chars.append(tok)
         return "".join(chars)
+
+    def encode_prefix_batch(self, prefix_seqs, max_len=None):
+        seq_len = int(self.max_len if max_len is None else max_len)
+        pad_id = int(self.pad_id)
+
+        if not prefix_seqs:
+            return np.empty((0, seq_len), dtype=np.int64)
+
+        batch = np.full((len(prefix_seqs), seq_len), pad_id, dtype=np.int64)
+        for row_idx, seq in enumerate(prefix_seqs):
+            if isinstance(seq, str):
+                ids = self.encode_password(seq)
+            else:
+                ids = list(seq)
+            if len(ids) > seq_len:
+                ids = ids[-seq_len:]
+            if ids:
+                batch[row_idx, : len(ids)] = ids
+
+        return batch
