@@ -9,6 +9,7 @@ import gzip
 import tempfile
 import shutil
 import heapcy
+import time
 
 from script.test.model import Model
 
@@ -137,6 +138,26 @@ class FLABP(Model):
         }
         return eval_dict
 
+    def _python_string_generator(self, temp_file_name: str, offsets, n_samples: int):
+        t0 = time.perf_counter()
+        count = 0
+        with open(temp_file_name, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                s = line.rstrip("\r\n")
+                if not s:
+                    continue
+                if "\t" in s:
+                    s = s.rsplit("\t", 1)[0]
+                yield s
+                count += 1
+                if n_samples and count >= n_samples:
+                    break
+        print(
+            f"[I] - Python generator yielded {count} items in {time.perf_counter() - t0:.2f}s",
+            flush=True,
+        )
+
+
     def sample(self, evaluation_batch_size, eval_dict) -> Generator[str, None, None] | set[str]:
         lower_probability_threshold: float = get_lower_probability_threshold(
             eval_dict["n_samples"]
@@ -188,10 +209,27 @@ class FLABP(Model):
 
         eval_dict["tempfilename"] = temp_file_name
 
-        print("[I] - Returning String Generator")
+        t_gen = time.perf_counter()
+        print("[I] - Returning String Generator", flush=True)
+
+        # Swap to _python_string_generator(temp_file_name, offsets, eval_dict["n_samples"])
+        # if heapcy.string_generator stalls or is too slow
         gen = heapcy.string_generator(temp_file_name, offsets)
+
         if evaluation_batch_size < eval_dict["n_samples"]:
-            return set(gen)
+            t_set = time.perf_counter()
+            print("[I] - Materializing set(gen) for batch evaluation...", flush=True)
+            result_set = set(gen)
+            print(
+                f"[I] - Materialized {len(result_set)} items into set in {time.perf_counter() - t_set:.2f}s",
+                flush=True,
+            )
+            return result_set
+
+        print(
+            f"[I] - Created generator in {time.perf_counter() - t_gen:.2f}s",
+            flush=True,
+        )
         return gen
 
     def guessing_strategy(self, evaluation_batch_size, eval_dict):
@@ -203,3 +241,4 @@ class FLABP(Model):
             path = eval_dict.get(key)
             if path and os.path.exists(path):
                 os.remove(path)
+

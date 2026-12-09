@@ -311,13 +311,17 @@ class Model:
         return False
 
     def write_to_file(self, file, generated_data):
-        with gzip.open(file, "at") as file:
+        has_decode = hasattr(self.data, "decode_password")
+        has_remove_pad = hasattr(self.data, "remove_padding")
+        with gzip.open(file, "at") as f:
             for password in generated_data:
-                decoded_password = self.data.decode_password(password)
-                if decoded_password is None:
-                    continue
-                password = self.data.remove_padding(decoded_password)
-                file.write(password + "\n")
+                if has_decode:
+                    password = self.data.decode_password(password)
+                    if password is None:
+                        continue
+                if has_remove_pad:
+                    password = self.data.remove_padding(password)
+                f.write(str(password) + "\n")
 
     def prepare_data(self, train_passwords, test_passwords, max_length):
         """
@@ -392,16 +396,16 @@ class Model:
                 self.guesses = []
 
     def evaluate(
-        self, n_samples, evaluation_batch_sizedation_mode=False, validation_mode=False
+        self, n_samples, evaluation_batch_size=0, validation_mode=False
     ):
-        print(f"Generating {n_samples} passwords...")
+        print(f"Generating {n_samples} passwords...", flush=True)
         save_every = 1000000
         save_guesses = self.save_guesses and not validation_mode
         save_matches = self.save_matches and not validation_mode
 
         evaluation_batch_size = max(
-        int(self.params["eval"].get("evaluation_batch_size", 0)),
-        int(n_samples) + 1,
+            int(self.params["eval"].get("evaluation_batch_size", 0)),
+            int(n_samples) + 1,
         )
         if n_samples < evaluation_batch_size:
             n_batches, evaluation_batch_size = 1, int(n_samples)
@@ -416,18 +420,50 @@ class Model:
         self.guesses: list[str] = []
         self.matches: set[str] = set()
 
-        for _ in range(n_batches):
-            generated_passwords: list[str] | Generator[str,None,None] = self.sample(
+        for batch_idx in range(n_batches):
+            t_sample = time.perf_counter()
+            generated_passwords: list[str] | Generator[str, None, None] = self.sample(
                 evaluation_batch_size, eval_dict
             )
-            if n_batches == 1:
-                for sample in generated_passwords:
-                    self.guesses.append(sample)
-                    if sample in self.data.test_passwords:
-                        self.matches.add(sample)
+            print(
+                f"[I] - Batch {batch_idx + 1}/{n_batches}: self.sample() returned in {time.perf_counter() - t_sample:.2f}s",
+                flush=True,
+            )
 
-                    self.guessing_strategy(evaluation_batch_size, eval_dict)
-                    self.helper_write_to_file(save_every, save_guesses)
+            if n_batches == 1:
+                t_loop = time.perf_counter()
+                last_log = t_loop
+                seen = 0
+                test_passwords = (
+                    self.data.test_passwords
+                    if isinstance(self.data.test_passwords, (set, frozenset))
+                    else set(self.data.test_passwords)
+                )
+                guesses = self.guesses
+                matches_set = self.matches
+
+                for sample in generated_passwords:
+                    seen += 1
+                    guesses.append(sample)
+                    if sample in test_passwords:
+                        matches_set.add(sample)
+
+                    now = time.perf_counter()
+                    if now - last_log >= 15.0:
+                        elapsed = now - t_loop
+                        rate = seen / max(elapsed, 1e-6)
+                        print(
+                            f"[I] - Evaluated {seen} samples in {elapsed:.1f}s ({rate:.0f} it/s)",
+                            flush=True,
+                        )
+                        last_log = now
+
+                print(
+                    f"[I] - Iterated {seen} samples in {time.perf_counter() - t_loop:.2f}s",
+                    flush=True,
+                )
+                self.guessing_strategy(evaluation_batch_size, eval_dict)
+                self.helper_write_to_file(save_every, save_guesses)
 
             else:
                 self.guesses.extend(generated_passwords)
@@ -460,7 +496,7 @@ class Model:
         n_matches = len(self.matches)
         test_size = len(self.data.test_passwords)
         match_percentage = f"{(n_matches / test_size) * 100:.2f}%"
-        print(f"{n_matches} matches found ({match_percentage} of test set).")
+        print(f"{n_matches} matches found ({match_percentage} of test set).", flush=True)
         return n_matches, match_percentage, test_size
 
     def eval_init(self, n_samples, evaluation_batch_size):
