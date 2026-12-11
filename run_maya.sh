@@ -194,10 +194,11 @@ echo "=== [3/5] Running RQ1 command ==="
 "$PYTHON_BIN" main.py \
   --test_config config/test/rq1.yaml \
   --models fla flabp flatf flaus \
+  --train_datasets rockyou 000webhost linkedin \
   --n_samples 1000000 2500000 5000000 7500000 \
   --max_length 8 \
   --display_logs 1 \
-  --overwrite 1 \
+  --overwrite 0 \
   2>&1 | tee "$LOG_DIR/rq1.log"
 
 (df -h "$WORK_DIR" 2>/dev/null || df -h) | tee "$LOG_DIR/disk_usage_after_rq1.txt"
@@ -206,6 +207,7 @@ echo "=== [4/5] Running RQ5.1 command (after RQ1 completes) ==="
 "$PYTHON_BIN" main.py \
   --test_config config/test/rq5.1.yaml \
   --models fla flabp flatf flaus \
+  --train_datasets rockyou 000webhost linkedin \
   --n_samples 1000000 \
   --max_length 8 \
   --display_logs 1 \
