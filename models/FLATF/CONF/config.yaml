@@ -2,11 +2,11 @@ data:
   char_bag: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789~!@#$%^&*(),.<>/?'\"{}[]\\|-_=+;: `\n"
 
 train:
-  batch_size: 1024
-  dense_hidden_size: 128
-  epochs: 5
-  lstm_hidden_size: 256
+  batch_size: 128
+  dense_hidden_size: 512
+  epochs: 20
+  lstm_hidden_size: 1000
 
 eval:
-  checkpoint_frequency: 3
+  checkpoint_frequency: 5
   chunk_size_guesser: 4000

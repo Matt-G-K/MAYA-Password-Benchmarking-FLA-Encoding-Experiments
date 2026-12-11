@@ -4,13 +4,13 @@ data:
   max_token_len: 13
 
 train:
-  lstm_hidden_size: 256
-  dense_hidden_size: 128
+  lstm_hidden_size: 1000
+  dense_hidden_size: 512
   embedding_dim: 128
-  epochs: 5
-  batch_size: 1024
+  epochs: 20
+  batch_size: 128
   learning_rate: 0.001
 
 eval:
-  checkpoint_frequency: 3
+  checkpoint_frequency: 5
   chunk_size_guesser: 4000
