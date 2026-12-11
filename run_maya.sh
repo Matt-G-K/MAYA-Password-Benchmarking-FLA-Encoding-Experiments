@@ -75,7 +75,7 @@ fi
 
 if command -v uv >/dev/null 2>&1; then
     uv python install 3.13.17
-    uv venv --python 3.13.17 .venv-py313
+    uv venv --clear --python 3.13.17 .venv-py313
     # shellcheck disable=SC1091
     source .venv-py313/bin/activate
     uv pip install --python python -r "$REQ_FILE" || true
